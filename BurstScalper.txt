@@ -1,0 +1,1059 @@
+//+------------------------------------------------------------------+
+//|                                                 BurstScalper.mq5 |
+//|             XAUUSD "burst scalper" for MT5 hedging accounts      |
+//|                                                                  |
+//| Re-implementation written ONLY from behaviour observed in a      |
+//| screen recording (MT5 Positions tab, no chart visible):          |
+//|   - batches of up to ~7 same-direction positions on XAUUSD,      |
+//|     staggered a few points apart, fixed 0.19 lots, ~1:500        |
+//|   - each position closed individually (+2..12 pts typical,       |
+//|     occasional 100+ pt runners, small 1-5 pt losses, rare ~36)   |
+//|   - direction flips buy<->sell between batches every 1-2 min     |
+//|                                                                  |
+//| Design mapping (assumptions - all adjustable via inputs):        |
+//|   batch direction    = tick momentum / EMA / both-agree filter   |
+//|   staggered entries  = next entry once price moves InpSpacingPts |
+//|                        beyond the previous entry in the trade's  |
+//|                        favour (negative value = averaging)       |
+//|   +2..12 pt wins     = giveback exit (peak profit falls back)    |
+//|   1-5 pt losses      = flip exit (signal turns against batch)    |
+//|   rare ~36 pt losses = emergency hard SL on the order (~40 pts)  |
+//|   100+ pt runners    = set InpTakeProfitPts = 0 (a fixed TP 12   |
+//|                        caps winners; runners need no/small TP)   |
+//|                                                                  |
+//| POINT UNIT: every "*Pts" input is measured in EA points. On a    |
+//| 3-digit gold quote (point = 0.001, e.g. Exness) the unit is      |
+//| auto-scaled x10 so that 1 EA point stays 0.01 as in the video    |
+//| (InpPointMult overrides).                                        |
+//|                                                                  |
+//| REQUIREMENTS:                                                    |
+//|   - MT5 HEDGING account (init fails on netting accounts)         |
+//|   - attach to XAUUSD; backtest with "Every tick based on         |
+//|     real ticks" - the logic is tick-driven, not bar-driven       |
+//|   - SPREAD WARNING: the recorded account showed ~1 point spread. |
+//|     With TP 12 pts and typical wins of 2-12 pts the spread IS    |
+//|     the edge. On an account with 15-25 pts spread the same       |
+//|     settings lose money. Always test with your own broker's      |
+//|     real tick/spread data before going anywhere near live.       |
+//+------------------------------------------------------------------+
+#property copyright   "Independent re-implementation - educational use"
+#property link        ""
+#property version     "1.02"
+#property description "Batch burst-scalper for XAUUSD on MT5 hedging accounts."
+#property description "Opens staggered same-direction batches and manages every"
+#property description "position individually: order TP/SL, giveback, flip exit."
+
+#include <Trade\Trade.mqh>
+
+//+------------------------------------------------------------------+
+//| Direction filter modes                                           |
+//+------------------------------------------------------------------+
+enum ENUM_DIR_MODE
+  {
+   DIR_TICK_MOMENTUM = 0,  // Tick momentum (net move of last N ticks)
+   DIR_EMA_CROSS     = 1,  // Fast/slow EMA relationship
+   DIR_BOTH_AGREE    = 2   // Tick momentum AND EMA must agree
+  };
+
+//+------------------------------------------------------------------+
+//| Inputs                                                           |
+//+------------------------------------------------------------------+
+input group "General"
+input ulong           InpMagic             = 902114;            // Magic number
+input int             InpSlippagePoints    = 20;                // Max price deviation (platform points)
+input string          InpCommentText       = "BurstScalper";    // Trade comment
+input double          InpPointMult         = 0.0;               // Point multiplier (0 = auto: x10 on 0.001 quotes)
+
+input group "Direction filter"
+input ENUM_DIR_MODE   InpDirMode           = DIR_TICK_MOMENTUM; // Filter mode
+input int             InpTickWindow        = 20;                // Tick momentum: window in ticks (2..2000)
+input double          InpTickThresholdPts  = 5.0;               // Tick momentum: min net move (points)
+input ENUM_TIMEFRAMES InpEmaTimeframe      = PERIOD_M1;         // EMA timeframe
+input int             InpFastEmaPeriod     = 8;                 // Fast EMA period
+input int             InpSlowEmaPeriod     = 21;                // Slow EMA period
+input double          InpEmaMinGapPts      = 0.0;               // EMA min gap (points, 0 = off)
+
+input group "Entries / batch"
+input double          InpLot               = 0.19;              // Fixed lot size
+input int             InpMaxPositions      = 7;                 // Max simultaneous positions per direction
+input double          InpSpacingPts        = 3.0;               // Spacing between same-direction entries (points, negative = averaging)
+input int             InpEntryDelayMs      = 250;               // Min delay between entries (ms, tick time)
+input int             InpBatchRemainMax    = 2;                 // New batch only while EA open positions <= this
+input int             InpBatchCooldownSec  = 75;                // Min seconds between batch starts
+input bool            InpAlternateDir      = true;              // Flip direction between consecutive batches
+input bool            InpOneDirectionOnly  = false;             // Never hold buy and sell at the same time
+
+input group "Per-position exits"
+input double          InpTakeProfitPts     = 12.0;              // Take profit (points, 0 = off, allows runners)
+input double          InpStopLossPts       = 40.0;              // Emergency hard stop loss on order (points)
+input double          InpGivebackArmPts    = 6.0;               // Giveback: arm after peak profit (points)
+input double          InpGivebackDropPts   = 4.0;               // Giveback: close when profit falls below peak - drop
+input bool            InpFlipExit          = true;              // Close positions when signal flips against them
+input int             InpFlipExitTicks     = 3;                 // Flip must persist this many ticks
+
+input group "Filters"
+input double          InpMaxSpreadPts      = 20.0;              // Max spread (points)
+input bool            InpUseTimeFilter     = false;             // Use trading-hours filter
+input int             InpStartHour         = 1;                 // Session start hour (server time)
+input int             InpStartMinute       = 0;                 // Session start minute
+input int             InpEndHour           = 23;                // Session end hour (server time)
+input int             InpEndMinute         = 0;                 // Session end minute
+
+input group "Risk"
+input double          InpMinMarginLevel    = 300.0;             // Min margin level after entry (%)
+input double          InpDailyLossPct      = 5.0;               // Daily loss halt (% of day-start equity, 0 = off)
+input bool            InpDailyLossCloseAll = false;             // Close all positions when daily halt triggers
+input double          InpBasketTPMoney     = 0.0;               // Basket take profit in money (0 = off)
+input double          InpBasketSLMoney     = 0.0;               // Basket stop loss in money (0 = off)
+
+//+------------------------------------------------------------------+
+//| Snapshot of this EA's open positions on the chart symbol         |
+//+------------------------------------------------------------------+
+struct SStats
+  {
+   int               total;       // all EA positions on this symbol
+   int               buys;        // of which buys
+   int               sells;       // of which sells
+   double            volBuy;      // aggregate buy volume
+   double            volSell;     // aggregate sell volume
+  };
+
+//--- trade object and cached symbol properties
+CTrade                  g_trade;
+double                  g_point         = 0.0;   // platform point (SYMBOL_POINT)
+double                  g_pt            = 0.0;   // EA point unit = platform point x InpPointMult
+double                  g_ptMult        = 1.0;
+int                     g_digits        = 0;
+int                     g_tickWin       = 0;
+double                  g_lotMin        = 0.0;
+double                  g_lotMax        = 0.0;
+double                  g_lotStep       = 0.0;
+int                     g_lotDigits     = 2;
+ENUM_ORDER_TYPE_FILLING g_filling       = ORDER_FILLING_RETURN;
+int                     g_hFastEma      = INVALID_HANDLE;
+int                     g_hSlowEma      = INVALID_HANDLE;
+
+//--- tick momentum ring buffer
+double                  g_tickBuf[];
+int                     g_tickHead      = 0;
+int                     g_tickFilled    = 0;
+
+//--- peak-profit tracking for the giveback exit (per open ticket)
+ulong                   g_trkTicket[];
+double                  g_trkPeak[];
+int                     g_trkCount      = 0;
+
+//--- batch state
+int                     g_batchDir      = 0;   // current batch direction: +1 buy / -1 sell / 0 none
+int                     g_batchOpened   = 0;   // entries opened in the current batch
+long                    g_batchStartMsc = 0;   // tick time (msc) when the current batch started
+int                     g_lastBatchDir  = 0;   // direction of the most recent batch
+long                    g_lastEntryMsc  = 0;   // tick time (msc) of the most recent entry
+double                  g_lastBuyEntry  = 0.0; // entry price of the most recent buy (current batch)
+double                  g_lastSellEntry = 0.0; // entry price of the most recent sell (current batch)
+
+//--- flip-exit counters: consecutive ticks with opposite bias
+int                     g_oppBuyTicks   = 0;
+int                     g_oppSellTicks  = 0;
+
+//--- daily-loss halt state
+int                     g_dayKey        = 0;
+double                  g_dayStartEquity = 0.0;
+bool                    g_dailyHalt     = false;
+bool                    g_dailyClosed   = false;
+
+//--- per-tick cached values for the status panel
+SStats                  g_stats;
+int                     g_biasTick      = 0;
+int                     g_biasEma       = 0;
+double                  g_spreadPts     = 0.0;
+
+//+------------------------------------------------------------------+
+//| Small text helpers                                               |
+//+------------------------------------------------------------------+
+string DirName(const int dir)
+  {
+   if(dir > 0)
+      return "BUY";
+   if(dir < 0)
+      return "SELL";
+   return "FLAT";
+  }
+
+string BiasName(const int bias)
+  {
+   if(bias > 0)
+      return "LONG";
+   if(bias < 0)
+      return "SHORT";
+   return "NEUTRAL";
+  }
+
+string FillName(const ENUM_ORDER_TYPE_FILLING filling)
+  {
+   if(filling == ORDER_FILLING_FOK)
+      return "FOK";
+   if(filling == ORDER_FILLING_IOC)
+      return "IOC";
+   return "RETURN";
+  }
+
+//+------------------------------------------------------------------+
+//| Number of decimal places implied by the volume step              |
+//+------------------------------------------------------------------+
+int LotDigitsFromStep(double step)
+  {
+   int digits = 0;
+   double s = step;
+   while(digits < 8 && MathAbs(s - MathRound(s)) > 1e-10)
+     {
+      s *= 10.0;
+      digits++;
+     }
+   return digits;
+  }
+
+//+------------------------------------------------------------------+
+//| Clamp lot to symbol limits and round DOWN to the volume step     |
+//+------------------------------------------------------------------+
+double NormalizeLot(double lot)
+  {
+   if(g_lotStep > 0.0)
+      lot = MathFloor(lot / g_lotStep + 1e-9) * g_lotStep;
+   lot = MathMax(g_lotMin, MathMin(g_lotMax, lot));
+   return NormalizeDouble(lot, g_lotDigits);
+  }
+
+//+------------------------------------------------------------------+
+//| Retcode classification                                           |
+//+------------------------------------------------------------------+
+bool IsRetryableRetcode(const uint code)
+  {
+   switch(code)
+     {
+      case TRADE_RETCODE_REQUOTE:
+      case TRADE_RETCODE_TIMEOUT:
+      case TRADE_RETCODE_PRICE_CHANGED:
+      case TRADE_RETCODE_PRICE_OFF:
+      case TRADE_RETCODE_TOO_MANY_REQUESTS:
+      case TRADE_RETCODE_CONNECTION:
+         return true;
+     }
+   return false;
+  }
+
+bool IsAcceptRetcode(const uint code)
+  {
+   return (code == TRADE_RETCODE_DONE ||
+           code == TRADE_RETCODE_DONE_PARTIAL ||
+           code == TRADE_RETCODE_PLACED);
+  }
+
+//+------------------------------------------------------------------+
+//| Collect a snapshot of this EA's open positions on this symbol    |
+//+------------------------------------------------------------------+
+void CollectStats(SStats &stats)
+  {
+   stats.total    = 0;
+   stats.buys     = 0;
+   stats.sells    = 0;
+   stats.volBuy   = 0.0;
+   stats.volSell  = 0.0;
+
+   int positions = PositionsTotal();
+   for(int i = 0; i < positions; i++)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0)
+         continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic)
+         continue;
+
+      double vol = PositionGetDouble(POSITION_VOLUME);
+      stats.total++;
+      if((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY)
+        {
+         stats.buys++;
+         stats.volBuy += vol;
+        }
+      else
+        {
+         stats.sells++;
+         stats.volSell += vol;
+        }
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Seed last-entry prices from already-open positions (restart)     |
+//+------------------------------------------------------------------+
+void SeedLastEntryPrices()
+  {
+   long bestBuyMsc  = 0;
+   long bestSellMsc = 0;
+   int positions = PositionsTotal();
+   for(int i = 0; i < positions; i++)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0)
+         continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic)
+         continue;
+
+      long   msc  = PositionGetInteger(POSITION_TIME_MSC);
+      double open = PositionGetDouble(POSITION_PRICE_OPEN);
+      if((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY)
+        {
+         if(msc >= bestBuyMsc)
+           {
+            bestBuyMsc  = msc;
+            g_lastBuyEntry = open;
+           }
+        }
+      else
+        {
+         if(msc >= bestSellMsc)
+           {
+            bestSellMsc  = msc;
+            g_lastSellEntry = open;
+           }
+        }
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Tick momentum: net move (points) across the tick window          |
+//+------------------------------------------------------------------+
+void PushTick(const double bid)
+  {
+   if(g_tickWin <= 0)
+      return;
+   g_tickBuf[g_tickHead] = bid;
+   g_tickHead = (g_tickHead + 1) % g_tickWin;
+   if(g_tickFilled < g_tickWin)
+      g_tickFilled++;
+  }
+
+int TickMomentumBias()
+  {
+   if(g_tickFilled < g_tickWin)
+      return 0;
+   double oldest = g_tickBuf[g_tickHead];
+   double newest = g_tickBuf[(g_tickHead + g_tickWin - 1) % g_tickWin];
+   double netPts = (newest - oldest) / g_pt;
+   if(netPts >= InpTickThresholdPts)
+      return 1;
+   if(netPts <= -InpTickThresholdPts)
+      return -1;
+   return 0;
+  }
+
+//+------------------------------------------------------------------+
+//| EMA bias on the configured timeframe (current forming values)    |
+//+------------------------------------------------------------------+
+int EmaBias()
+  {
+   if(g_hFastEma == INVALID_HANDLE || g_hSlowEma == INVALID_HANDLE)
+      return 0;
+   double fast[];
+   double slow[];
+   if(CopyBuffer(g_hFastEma, 0, 0, 1, fast) < 1)
+      return 0;
+   if(CopyBuffer(g_hSlowEma, 0, 0, 1, slow) < 1)
+      return 0;
+   double gapPts = (fast[0] - slow[0]) / g_pt;
+   if(gapPts > InpEmaMinGapPts)
+      return 1;
+   if(gapPts < -InpEmaMinGapPts)
+      return -1;
+   return 0;
+  }
+
+//+------------------------------------------------------------------+
+//| Combined direction bias according to the selected filter mode    |
+//+------------------------------------------------------------------+
+int CombinedBias()
+  {
+   if(InpDirMode == DIR_TICK_MOMENTUM)
+      return g_biasTick;
+   if(InpDirMode == DIR_EMA_CROSS)
+      return g_biasEma;
+   return (g_biasTick == g_biasEma) ? g_biasTick : 0;   // DIR_BOTH_AGREE
+  }
+
+//+------------------------------------------------------------------+
+//| Trading-hours filter (server time, supports overnight sessions)  |
+//+------------------------------------------------------------------+
+bool InTradingWindow()
+  {
+   if(!InpUseTimeFilter)
+      return true;
+   MqlDateTime dt;
+   TimeToStruct(TimeCurrent(), dt);
+   int now  = dt.hour * 60 + dt.min;
+   int from = InpStartHour * 60 + InpStartMinute;
+   int to   = InpEndHour * 60 + InpEndMinute;
+   if(from == to)
+      return true;                     // degenerate session = 24h
+   if(from < to)
+      return (now >= from && now < to);
+   return (now >= from || now < to);   // overnight session wraps midnight
+  }
+
+//+------------------------------------------------------------------+
+//| Margin check for one more position of the given size             |
+//+------------------------------------------------------------------+
+bool MarginOK(const int dir, const double lot, const double price)
+  {
+   ENUM_ORDER_TYPE type = (dir > 0) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+   double need = 0.0;
+   if(!OrderCalcMargin(type, _Symbol, lot, price, need))
+      return false;
+   double freeMargin = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
+   if(need > freeMargin * 0.95)
+      return false;
+   double marginUsed = AccountInfoDouble(ACCOUNT_MARGIN) + need;
+   if(marginUsed <= 0.0)
+      return true;
+   double level = AccountInfoDouble(ACCOUNT_EQUITY) / marginUsed * 100.0;
+   return (level >= InpMinMarginLevel);
+  }
+
+//+------------------------------------------------------------------+
+//| Broker per-direction aggregate volume limit                      |
+//+------------------------------------------------------------------+
+bool VolumeLimitOK(const int dir, const double lot)
+  {
+   double limit = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_LIMIT);
+   if(limit <= 0.0)
+      return true;
+   double current = (dir > 0) ? g_stats.volBuy : g_stats.volSell;
+   return (current + lot <= limit + 1e-8);
+  }
+
+//+------------------------------------------------------------------+
+//| Send one market order with attached SL/TP, retrying transients   |
+//+------------------------------------------------------------------+
+bool OpenPosition(const int dir, const double lot)
+  {
+   for(int attempt = 0; attempt < 3; attempt++)
+     {
+      MqlTick tick;
+      if(!SymbolInfoTick(_Symbol, tick))
+         continue;
+      double price     = (dir > 0) ? tick.ask : tick.bid;
+      double spreadPts = (tick.ask - tick.bid) / g_pt;
+      double stopsPts  = (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * g_point / g_pt;
+
+      // hard SL must clear stops level plus the current spread;
+      // TP is checked against the far side, so a 1-pt buffer suffices
+      double slDist = MathMax(InpStopLossPts, stopsPts + spreadPts + 1.0);
+      double tpDist = MathMax(InpTakeProfitPts, stopsPts + 1.0);
+
+      double sl = 0.0;
+      double tp = 0.0;
+      if(dir > 0)
+        {
+         if(InpStopLossPts > 0.0)
+            sl = NormalizeDouble(price - slDist * g_pt, g_digits);
+         if(InpTakeProfitPts > 0.0)
+            tp = NormalizeDouble(price + tpDist * g_pt, g_digits);
+        }
+      else
+        {
+         if(InpStopLossPts > 0.0)
+            sl = NormalizeDouble(price + slDist * g_pt, g_digits);
+         if(InpTakeProfitPts > 0.0)
+            tp = NormalizeDouble(price - tpDist * g_pt, g_digits);
+        }
+
+      bool sent = (dir > 0)
+                  ? g_trade.Buy(lot, _Symbol, price, sl, tp, InpCommentText)
+                  : g_trade.Sell(lot, _Symbol, price, sl, tp, InpCommentText);
+      uint code = g_trade.ResultRetcode();
+
+      if(sent && IsAcceptRetcode(code))
+         return true;
+
+      if(!IsRetryableRetcode(code))
+        {
+         static long s_lastRejectMsc = 0;    // throttle journal spam
+         if(tick.time_msc - s_lastRejectMsc > 60000)
+           {
+            PrintFormat("BurstScalper: open %s rejected, retcode %u (%s)",
+                        DirName(dir), code, g_trade.ResultRetcodeDescription());
+            s_lastRejectMsc = tick.time_msc;
+           }
+         return false;
+        }
+      if(!MQLInfoInteger(MQL_TESTER))
+         Sleep(100);
+     }
+   return false;
+  }
+
+//+------------------------------------------------------------------+
+//| Close one position by ticket with retries                        |
+//+------------------------------------------------------------------+
+bool ClosePositionByTicket(const ulong ticket, const string reason)
+  {
+   for(int attempt = 0; attempt < 3; attempt++)
+     {
+      if(!PositionSelectByTicket(ticket))
+         return true;                    // already gone
+      bool sent = g_trade.PositionClose(ticket);
+      uint code = g_trade.ResultRetcode();
+      if(sent && IsAcceptRetcode(code))
+        {
+         PrintFormat("BurstScalper: closed #%I64u (%s)", ticket, reason);
+         return true;
+        }
+      if(!IsRetryableRetcode(code))
+        {
+         MqlTick tick;
+         if(SymbolInfoTick(_Symbol, tick))
+           {
+            static long s_lastRejectMsc = 0;   // throttle journal spam
+            if(tick.time_msc - s_lastRejectMsc > 60000)
+              {
+               PrintFormat("BurstScalper: close #%I64u failed, retcode %u (%s)",
+                           ticket, code, g_trade.ResultRetcodeDescription());
+               s_lastRejectMsc = tick.time_msc;
+              }
+           }
+         return false;
+        }
+      if(!MQLInfoInteger(MQL_TESTER))
+         Sleep(100);
+     }
+   return false;
+  }
+
+//+------------------------------------------------------------------+
+//| Close every EA position on this symbol (repeat until flat)       |
+//+------------------------------------------------------------------+
+void CloseAllPositions(const string reason)
+  {
+   for(int pass = 0; pass < 5; pass++)
+     {
+      int positions = PositionsTotal();
+      ulong tickets[];
+      ArrayResize(tickets, positions);
+      int n = 0;
+      for(int i = 0; i < positions; i++)
+        {
+         ulong ticket = PositionGetTicket(i);
+         if(ticket == 0)
+            continue;
+         if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+            continue;
+         if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic)
+            continue;
+         tickets[n++] = ticket;
+        }
+      if(n == 0)
+         return;
+      for(int i = 0; i < n; i++)
+         ClosePositionByTicket(tickets[i], reason);
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Peak-profit tracker for the giveback exit                        |
+//+------------------------------------------------------------------+
+int TrackIndexOf(const ulong ticket)
+  {
+   for(int i = 0; i < g_trkCount; i++)
+      if(g_trkTicket[i] == ticket)
+         return i;
+   return -1;
+  }
+
+void TrackUpdate(const ulong ticket, const double profitPts)
+  {
+   int idx = TrackIndexOf(ticket);
+   if(idx < 0)
+     {
+      int n = g_trkCount + 1;
+      ArrayResize(g_trkTicket, n);
+      ArrayResize(g_trkPeak, n);
+      g_trkTicket[g_trkCount] = ticket;
+      g_trkPeak[g_trkCount]   = profitPts;   // seed with current profit
+      g_trkCount = n;
+      return;
+     }
+   if(profitPts > g_trkPeak[idx])
+      g_trkPeak[idx] = profitPts;
+  }
+
+double TrackPeak(const ulong ticket)
+  {
+   int idx = TrackIndexOf(ticket);
+   return (idx >= 0) ? g_trkPeak[idx] : 0.0;
+  }
+
+void TrackCleanup()
+  {
+   for(int i = g_trkCount - 1; i >= 0; i--)
+     {
+      if(!PositionSelectByTicket(g_trkTicket[i]))
+        {
+         for(int j = i; j < g_trkCount - 1; j++)
+           {
+            g_trkTicket[j] = g_trkTicket[j + 1];
+            g_trkPeak[j]   = g_trkPeak[j + 1];
+           }
+         g_trkCount--;
+        }
+     }
+   ArrayResize(g_trkTicket, g_trkCount);
+   ArrayResize(g_trkPeak, g_trkCount);
+  }
+
+//+------------------------------------------------------------------+
+//| Manage exits: flip exit, giveback exit, basket TP/SL in money    |
+//+------------------------------------------------------------------+
+void ManageOpenPositions(const MqlTick &tick, const int bias)
+  {
+   // consecutive-tick counters for the flip exit
+   if(bias < 0)
+      g_oppBuyTicks++;
+   else
+      g_oppBuyTicks = 0;
+   if(bias > 0)
+      g_oppSellTicks++;
+   else
+      g_oppSellTicks = 0;
+
+   // collect EA tickets (indexes shift while closing, so snapshot first)
+   int positions = PositionsTotal();
+   ulong tickets[];
+   ArrayResize(tickets, positions);
+   int n = 0;
+   for(int i = 0; i < positions; i++)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0)
+         continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic)
+         continue;
+      tickets[n++] = ticket;
+     }
+   ArrayResize(tickets, n);
+   if(n == 0)
+     {
+      TrackCleanup();
+      return;
+     }
+
+   // pass 1: update peak profits and basket P/L (profit + swap)
+   double basket = 0.0;
+   for(int i = 0; i < n; i++)
+     {
+      if(!PositionSelectByTicket(tickets[i]))
+         continue;
+      bool isBuy = ((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY);
+      double open = PositionGetDouble(POSITION_PRICE_OPEN);
+      basket += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+      double profitPts = isBuy ? (tick.bid - open) / g_pt
+                               : (open - tick.ask) / g_pt;
+      TrackUpdate(tickets[i], profitPts);
+     }
+
+   // pass 2: individual exits
+   bool flipBuy  = (InpFlipExit && g_oppBuyTicks  >= InpFlipExitTicks);
+   bool flipSell = (InpFlipExit && g_oppSellTicks >= InpFlipExitTicks);
+   for(int i = 0; i < n; i++)
+     {
+      if(!PositionSelectByTicket(tickets[i]))
+         continue;
+      bool isBuy = ((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY);
+      double open = PositionGetDouble(POSITION_PRICE_OPEN);
+      double profitPts = isBuy ? (tick.bid - open) / g_pt
+                               : (open - tick.ask) / g_pt;
+
+      // flip exit: the direction filter turned against this position
+      if((isBuy && flipBuy) || (!isBuy && flipSell))
+        {
+         ClosePositionByTicket(tickets[i], "signal flip");
+         continue;
+        }
+      // giveback exit: armed peak profit has given InpGivebackDropPts back
+      double peak = TrackPeak(tickets[i]);
+      if(peak >= InpGivebackArmPts && profitPts <= peak - InpGivebackDropPts)
+        {
+         ClosePositionByTicket(tickets[i], "giveback");
+         continue;
+        }
+     }
+
+   // basket exits in money
+   if(InpBasketTPMoney > 0.0 && basket >= InpBasketTPMoney)
+      CloseAllPositions("basket TP");
+   else if(InpBasketSLMoney > 0.0 && basket <= -MathAbs(InpBasketSLMoney))
+      CloseAllPositions("basket SL");
+
+   TrackCleanup();
+  }
+
+//+------------------------------------------------------------------+
+//| Batch lifecycle + staggered entries                              |
+//+------------------------------------------------------------------+
+void TryEnter(const MqlTick &tick, const int bias, const long nowMsc)
+  {
+   if(bias == 0 || g_dailyHalt || !InTradingWindow())
+      return;
+   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) || !MQLInfoInteger(MQL_TRADE_ALLOWED))
+      return;
+   if(SymbolInfoInteger(_Symbol, SYMBOL_TRADE_MODE) != SYMBOL_TRADE_MODE_FULL)
+      return;
+   if(g_spreadPts > InpMaxSpreadPts)
+      return;
+
+   // one-direction-at-a-time option
+   if(InpOneDirectionOnly &&
+      ((bias > 0 && g_stats.sells > 0) || (bias < 0 && g_stats.buys > 0)))
+      return;
+
+   // ---- batch lifecycle ---------------------------------------------
+   bool cooldownOK   = (nowMsc - g_batchStartMsc >= (long)InpBatchCooldownSec * 1000);
+   bool remainOK     = (g_stats.total <= InpBatchRemainMax);
+   bool altOK        = (!InpAlternateDir || g_lastBatchDir == 0 || bias != g_lastBatchDir);
+   bool batchExpired = (cooldownOK && remainOK);
+   bool batchContinue = (g_batchDir == bias && g_batchOpened < InpMaxPositions && !batchExpired);
+
+   if(!batchContinue)
+     {
+      // a new batch needs: previous batch mostly closed, cooldown elapsed,
+      // and (optionally) the opposite direction of the previous batch
+      if(!(remainOK && cooldownOK && altOK))
+         return;
+      g_batchDir      = bias;
+      g_batchOpened   = 0;
+      g_batchStartMsc = nowMsc;
+      g_lastBatchDir  = bias;
+      // a fresh batch has no previous entry: spacing staggers entries
+      // within one batch only, it must never leak across batches
+      if(bias > 0)
+         g_lastBuyEntry = 0.0;
+      else
+         g_lastSellEntry = 0.0;
+      PrintFormat("BurstScalper: new %s batch started", DirName(bias));
+     }
+
+   // ---- staggered entry gates ---------------------------------------
+   int countDir = (bias > 0) ? g_stats.buys : g_stats.sells;
+   if(countDir >= InpMaxPositions)
+      return;
+
+   // spacing: price must have moved past the previous entry of this batch
+   double lastEntry = (bias > 0) ? g_lastBuyEntry : g_lastSellEntry;
+   if(lastEntry > 0.0)
+     {
+      double movedPts = (bias > 0) ? (tick.ask - lastEntry) / g_pt
+                                   : (lastEntry - tick.bid) / g_pt;
+      if(InpSpacingPts >= 0.0)
+        {
+         if(movedPts < InpSpacingPts)     // stagger into the move
+            return;
+        }
+      else
+        {
+         if(movedPts > InpSpacingPts)     // negative spacing = averaging
+            return;
+        }
+     }
+
+   // minimum delay between entries (tick-time based, tester friendly)
+   if(g_lastEntryMsc > 0 && nowMsc - g_lastEntryMsc < (long)InpEntryDelayMs)
+      return;
+
+   double lot = NormalizeLot(InpLot);
+   if(lot <= 0.0)
+      return;
+   double price = (bias > 0) ? tick.ask : tick.bid;
+   if(!MarginOK(bias, lot, price))
+      return;
+   if(!VolumeLimitOK(bias, lot))
+      return;
+
+   if(OpenPosition(bias, lot))
+     {
+      g_batchOpened++;
+      g_lastEntryMsc = nowMsc;
+      double fill = g_trade.ResultPrice();
+      if(fill <= 0.0)
+         fill = price;
+      if(bias > 0)
+         g_lastBuyEntry = fill;
+      else
+         g_lastSellEntry = fill;
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Day-start equity snapshot + daily loss halt                      |
+//| The anchor is kept in memory per day. Terminal global variables  |
+//| are only used LIVE for restart recovery - in the tester agent    |
+//| they do not survive between ticks, which would reset the anchor  |
+//| to current equity every tick and silently disable the halt.      |
+//+------------------------------------------------------------------+
+void UpdateDailyTracking()
+  {
+   MqlDateTime dt;
+   TimeToStruct(TimeCurrent(), dt);
+   int key = dt.year * 10000 + dt.mon * 100 + dt.day;
+   if(key != g_dayKey)
+     {
+      g_dayKey      = key;
+      g_dailyClosed = false;
+      bool live = (MQLInfoInteger(MQL_TESTER) == 0);
+      string keyName = StringFormat("BurstScalper_%I64u_day", InpMagic);
+      string eqName  = StringFormat("BurstScalper_%I64u_eq", InpMagic);
+      double saved = 0.0;
+      if(live && GlobalVariableCheck(keyName) && (int)GlobalVariableGet(keyName) == key)
+         saved = GlobalVariableGet(eqName);   // restart mid-day keeps the halt anchor
+      g_dayStartEquity = (saved > 0.0) ? saved : AccountInfoDouble(ACCOUNT_EQUITY);
+      if(live)
+        {
+         GlobalVariableSet(keyName, key);
+         GlobalVariableSet(eqName, g_dayStartEquity);
+        }
+     }
+
+   g_dailyHalt = false;
+   if(InpDailyLossPct > 0.0 && g_dayStartEquity > 0.0)
+     {
+      double ddPct = (g_dayStartEquity - AccountInfoDouble(ACCOUNT_EQUITY)) / g_dayStartEquity * 100.0;
+      if(ddPct >= InpDailyLossPct)
+         g_dailyHalt = true;
+     }
+
+   if(g_dailyHalt && InpDailyLossCloseAll && !g_dailyClosed)
+     {
+      CloseAllPositions("daily loss halt");
+      g_dailyClosed = true;
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| On-chart status panel                                            |
+//+------------------------------------------------------------------+
+void UpdateComment()
+  {
+   long batchStartSec = g_batchStartMsc / 1000;
+   int  elapsed       = (int)(TimeCurrent() - batchStartSec);
+   if(elapsed < 0)
+      elapsed = 0;
+   int remainSec = InpBatchCooldownSec - elapsed;
+   if(remainSec < 0)
+      remainSec = 0;
+
+   double ml    = AccountInfoDouble(ACCOUNT_MARGIN_LEVEL);
+   string mlTxt = (ml > 0.0) ? StringFormat("%.0f%%", ml) : "n/a";
+
+   string mode = (InpDirMode == DIR_TICK_MOMENTUM) ? "TICK"
+                 : ((InpDirMode == DIR_EMA_CROSS) ? "EMA" : "BOTH");
+
+   string s = StringFormat("BurstScalper %s | magic %I64u | 1 pt = %.3f\n", _Symbol, InpMagic, g_pt);
+   s += StringFormat("Filter %s | tick %s | ema %s | bias %s\n",
+                     mode, BiasName(g_biasTick), BiasName(g_biasEma), BiasName(CombinedBias()));
+   s += StringFormat("Spread %.1f pts (max %.1f) | margin level %s\n",
+                     g_spreadPts, InpMaxSpreadPts, mlTxt);
+   s += StringFormat("Positions %d (buy %d / sell %d) | batch %s %d/%d\n",
+                     g_stats.total, g_stats.buys, g_stats.sells,
+                     DirName(g_batchDir), g_batchOpened, InpMaxPositions);
+   s += StringFormat("Next batch in %d s | remain max %d | flip exit %s\n",
+                     remainSec, InpBatchRemainMax, InpFlipExit ? "ON" : "OFF");
+   if(g_dayStartEquity > 0.0)
+     {
+      double dayPct = (AccountInfoDouble(ACCOUNT_EQUITY) - g_dayStartEquity) / g_dayStartEquity * 100.0;
+      s += StringFormat("Day P/L %+.2f%% (halt at -%.1f%%) | basket money exits %s\n",
+                        dayPct, InpDailyLossPct,
+                        (InpBasketTPMoney > 0.0 || InpBasketSLMoney > 0.0) ? "on" : "off");
+     }
+
+   string flags = "";
+   if(g_dailyHalt)
+      flags += "[DAILY-HALT] ";
+   if(!InTradingWindow())
+      flags += "[OUT-OF-SESSION] ";
+   if(g_spreadPts > InpMaxSpreadPts)
+      flags += "[SPREAD-HIGH] ";
+   if(g_tickFilled < g_tickWin)
+      flags += "[WARM-UP] ";
+   s += "Status: " + ((flags == "") ? "trading" : flags);
+   Comment(s);
+  }
+
+//+------------------------------------------------------------------+
+//| Expert initialization                                            |
+//+------------------------------------------------------------------+
+int OnInit()
+  {
+   // 1) hard requirement: hedging account
+   if(AccountInfoInteger(ACCOUNT_MARGIN_MODE) != ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
+     {
+      Alert("BurstScalper: a HEDGING account is required (this account is netting). Init failed.");
+      return INIT_FAILED;
+     }
+
+   // 2) symbol sanity
+   g_point  = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+   g_digits = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
+   if(g_point <= 0.0 || g_digits <= 0)
+     {
+      Print("BurstScalper: invalid symbol point/digits, init failed.");
+      return INIT_FAILED;
+     }
+
+   // point unit: 3-digit gold quotes (0.001) are scaled x10 so that every
+   // "*Pts" input keeps meaning 0.01 as on the 2-digit quotes of the video
+   if(InpPointMult > 0.0)
+      g_ptMult = InpPointMult;
+   else
+      g_ptMult = (MathAbs(g_point - 0.001) < 1e-9) ? 10.0 : 1.0;
+   g_pt = g_point * g_ptMult;
+
+   g_lotMin  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   g_lotMax  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   g_lotStep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   if(g_lotMin <= 0.0 || g_lotMax <= 0.0 || g_lotStep <= 0.0)
+     {
+      Print("BurstScalper: invalid symbol volume limits, init failed.");
+      return INIT_FAILED;
+     }
+   g_lotDigits = LotDigitsFromStep(g_lotStep);
+
+   if(SymbolInfoInteger(_Symbol, SYMBOL_TRADE_MODE) != SYMBOL_TRADE_MODE_FULL)
+      Print("BurstScalper: warning - symbol trade mode is not FULL, trading may be blocked.");
+
+   // 3) input validation
+   g_tickWin = MathMax(2, MathMin(2000, InpTickWindow));
+   if(g_tickWin != InpTickWindow)
+      PrintFormat("BurstScalper: tick window clamped to %d.", g_tickWin);
+   ArrayResize(g_tickBuf, g_tickWin);
+   ArrayInitialize(g_tickBuf, 0.0);
+   g_tickHead   = 0;
+   g_tickFilled = 0;
+
+   if(InpStopLossPts <= 0.0)
+     {
+      Print("BurstScalper: InpStopLossPts must be > 0 (emergency hard SL), init failed.");
+      return INIT_PARAMETERS_INCORRECT;
+     }
+   if(InpTakeProfitPts < 0.0 || InpGivebackArmPts < 0.0 || InpGivebackDropPts <= 0.0)
+     {
+      Print("BurstScalper: invalid exit parameters, init failed.");
+      return INIT_PARAMETERS_INCORRECT;
+     }
+   if(InpMaxPositions < 1 || InpBatchRemainMax < 0 ||
+      InpBatchCooldownSec < 0 || InpEntryDelayMs < 0)
+     {
+      Print("BurstScalper: invalid batch parameters, init failed.");
+      return INIT_PARAMETERS_INCORRECT;
+     }
+   if(InpFlipExitTicks < 1)
+      Print("BurstScalper: InpFlipExitTicks < 1, flip exit will trigger on the first opposite tick.");
+
+   double lot = NormalizeLot(InpLot);
+   if(MathAbs(lot - InpLot) > 1e-9)
+      PrintFormat("BurstScalper: lot %.2f adjusted to %.2f (min %.2f / step %.2f / max %.2f).",
+                  InpLot, lot, g_lotMin, g_lotStep, g_lotMax);
+   if(lot <= 0.0)
+     {
+      Print("BurstScalper: lot normalised to zero, init failed.");
+      return INIT_PARAMETERS_INCORRECT;
+     }
+
+   // 4) direction filter setup (EMA handles only when the mode needs them)
+   if(InpDirMode != DIR_TICK_MOMENTUM)
+     {
+      if(InpFastEmaPeriod <= 0 || InpSlowEmaPeriod <= 0 || InpFastEmaPeriod >= InpSlowEmaPeriod)
+        {
+         Print("BurstScalper: EMA periods invalid (need 0 < fast < slow), init failed.");
+         return INIT_PARAMETERS_INCORRECT;
+        }
+      g_hFastEma = iMA(_Symbol, InpEmaTimeframe, InpFastEmaPeriod, 0, MODE_EMA, PRICE_CLOSE);
+      g_hSlowEma = iMA(_Symbol, InpEmaTimeframe, InpSlowEmaPeriod, 0, MODE_EMA, PRICE_CLOSE);
+      if(g_hFastEma == INVALID_HANDLE || g_hSlowEma == INVALID_HANDLE)
+        {
+         Print("BurstScalper: iMA handle creation failed, init failed.");
+         return INIT_FAILED;
+        }
+     }
+
+   // 5) filling mode supported by the symbol (prefer IOC, then FOK, else RETURN)
+   long filling = SymbolInfoInteger(_Symbol, SYMBOL_FILLING_MODE);
+   if((filling & SYMBOL_FILLING_IOC) == SYMBOL_FILLING_IOC)
+      g_filling = ORDER_FILLING_IOC;
+   else if((filling & SYMBOL_FILLING_FOK) == SYMBOL_FILLING_FOK)
+      g_filling = ORDER_FILLING_FOK;
+   else
+      g_filling = ORDER_FILLING_RETURN;
+
+   // 6) trade object
+   g_trade.SetExpertMagicNumber(InpMagic);
+   g_trade.SetDeviationInPoints((ulong)MathMax(1, InpSlippagePoints));
+   g_trade.SetTypeFilling(g_filling);
+   g_trade.SetAsyncMode(false);
+   g_trade.LogLevel(LOG_LEVEL_ERRORS);
+
+   // 7) restart recovery
+   SeedLastEntryPrices();
+   g_dayKey = 0;
+   UpdateDailyTracking();
+
+   PrintFormat("BurstScalper: init ok on %s | point %.5f x%.0f (1 pt = %.3f) | filling %s | lot min %.2f step %.2f max %.2f",
+               _Symbol, g_point, g_ptMult, g_pt, FillName(g_filling), g_lotMin, g_lotStep, g_lotMax);
+   return INIT_SUCCEEDED;
+  }
+
+//+------------------------------------------------------------------+
+//| Expert deinitialization                                          |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+  {
+   if(g_hFastEma != INVALID_HANDLE)
+      IndicatorRelease(g_hFastEma);
+   if(g_hSlowEma != INVALID_HANDLE)
+      IndicatorRelease(g_hSlowEma);
+   Comment("");
+  }
+
+//+------------------------------------------------------------------+
+//| Main tick handler                                                |
+//+------------------------------------------------------------------+
+void OnTick()
+  {
+   MqlTick tick;
+   if(!SymbolInfoTick(_Symbol, tick))
+      return;
+   long nowMsc = tick.time_msc;
+   if(nowMsc <= 0)
+      nowMsc = (long)TimeCurrent() * 1000;   // fallback for odd data feeds
+
+   UpdateDailyTracking();
+
+   // record the tick and compute both filter components once
+   PushTick(tick.bid);
+   g_biasTick   = TickMomentumBias();
+   g_biasEma    = EmaBias();
+   g_spreadPts  = (tick.ask - tick.bid) / g_pt;
+
+   // exits first so that entries see the post-exit state
+   ManageOpenPositions(tick, CombinedBias());
+
+   CollectStats(g_stats);
+   TryEnter(tick, CombinedBias(), nowMsc);
+
+   CollectStats(g_stats);
+   UpdateComment();
+  }
+//+------------------------------------------------------------------+
